@@ -15,6 +15,9 @@ object AppPreferences {
     private const val KEY_GPU_LAYERS = "gpu_layers"
     private const val KEY_CONTEXT_WINDOW_SIZE = "context_window_size"
     private const val KEY_CPU_THREADS = "cpu_threads"
+    private const val KEY_CPU_THREADS_BATCH = "cpu_threads_batch"
+    private const val KEY_KV_CACHE_TYPE = "kv_cache_type"
+    private const val KEY_SPECULATIVE_DECODING = "speculative_decoding"
     private const val KEY_SUSTAINED_PERF = "sustained_performance_mode"
 
     private const val KEY_SYSTEM_PROMPT = "system_prompt"
@@ -88,6 +91,30 @@ object AppPreferences {
 
     fun getCpuThreads(ctx: Context, default: Int): Int {
         return prefs(ctx).getInt(KEY_CPU_THREADS, default)
+    }
+
+    fun saveCpuThreadsBatch(ctx: Context, threads: Int) {
+        prefs(ctx).edit().putInt(KEY_CPU_THREADS_BATCH, threads).apply()
+    }
+
+    fun getCpuThreadsBatch(ctx: Context, default: Int): Int {
+        return prefs(ctx).getInt(KEY_CPU_THREADS_BATCH, default)
+    }
+
+    fun saveKvCacheType(ctx: Context, type: String) {
+        prefs(ctx).edit().putString(KEY_KV_CACHE_TYPE, type).apply()
+    }
+
+    fun getKvCacheType(ctx: Context, default: String = "Q4_0"): String {
+        return prefs(ctx).getString(KEY_KV_CACHE_TYPE, default) ?: default
+    }
+
+    fun saveSpeculativeDecoding(ctx: Context, enabled: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_SPECULATIVE_DECODING, enabled).apply()
+    }
+
+    fun isSpeculativeDecoding(ctx: Context, default: Boolean = true): Boolean {
+        return prefs(ctx).getBoolean(KEY_SPECULATIVE_DECODING, default)
     }
 
     fun saveSustainedPerformance(ctx: Context, enabled: Boolean) {

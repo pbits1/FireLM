@@ -27,11 +27,20 @@ class InferenceCoordinator {
         modelPath: String,
         contextWindowSize: Int,
         cpuThreads: Int,
-        requestedGpuLayers: Int
+        cpuThreadsBatch: Int = cpuThreads,
+        requestedGpuLayers: Int,
+        kvCacheType: Int = 4
     ): ModelLoadResult = withContext(Dispatchers.IO) {
         try { LlamaBridge.nativeInit() } catch (_: Throwable) { }
 
-        val h = LlamaBridge.nativeLoadModel(modelPath, contextWindowSize, cpuThreads, requestedGpuLayers)
+        val h = LlamaBridge.nativeLoadModel(
+            modelPath,
+            contextWindowSize,
+            cpuThreads,
+            cpuThreadsBatch,
+            requestedGpuLayers,
+            kvCacheType
+        )
         if (h != 0L) {
             handle = h
             val actualGpu = try { LlamaBridge.nativeGpuLayers(h) } catch (_: Throwable) { 0 }
@@ -55,6 +64,8 @@ class InferenceCoordinator {
         temp: Float,
         topP: Float,
         repeatPenalty: Float,
+        speculative: Boolean = true,
+        onMetrics: ((Float, Long) -> Unit)? = null,
         onToken: (String) -> Unit
     ): String = withContext(Dispatchers.IO) {
         val h = handle
@@ -68,6 +79,8 @@ class InferenceCoordinator {
             topP = topP,
             topK = 40,
             repeatPenalty = repeatPenalty,
+            speculative = speculative,
+            onMetrics = onMetrics,
             onToken = onToken,
             isCancelled = { isCancelled }
         )

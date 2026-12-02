@@ -851,10 +851,8 @@ fun ChatBubble(msg: ChatMsg, backend: String) {
 
                     val stats = msg.speedStats
                     if (stats != null) {
-                        // Extract tok/s compactly, e.g. "29.2 tok/s"
-                        val tokSec = Regex("""([0-9.]+\s*tok/s)""").find(stats)?.value ?: stats
                         Text(
-                            text = tokSec,
+                            text = stats,
                             style = TelemetryMetricStyle,
                             color = MaterialTheme.colorScheme.tertiary
                         )

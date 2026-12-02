@@ -12,10 +12,18 @@ object LlamaBridge {
     interface TokenCallback {
         fun onToken(piece: String)
         fun isCancelled(): Boolean
+        fun onMetrics(tokPerSec: Float, ttftMs: Long) {}
     }
 
     @JvmStatic external fun nativeInit()
-    @JvmStatic external fun nativeLoadModel(path: String, nCtx: Int, nThreads: Int, nGpuLayers: Int): Long
+    @JvmStatic external fun nativeLoadModel(
+        path: String,
+        nCtx: Int,
+        nThreads: Int,
+        nThreadsBatch: Int,
+        nGpuLayers: Int,
+        kvCacheType: Int
+    ): Long
     @JvmStatic external fun nativeGpuLayers(handle: Long): Int
     @JvmStatic external fun nativeResetContext(handle: Long)
     @JvmStatic external fun nativeFreeModel(handle: Long)
@@ -29,6 +37,7 @@ object LlamaBridge {
         topP: Float,
         topK: Int,
         repeatPenalty: Float,
+        speculative: Boolean,
         callback: TokenCallback?
     ): String
 
@@ -330,13 +339,18 @@ object LlamaBridge {
         topP: Float = 0.95f,
         topK: Int = 40,
         repeatPenalty: Float = 1.05f,
+        speculative: Boolean = true,
+        onMetrics: ((Float, Long) -> Unit)? = null,
         onToken: (String) -> Unit,
         isCancelled: () -> Boolean
     ): String = withContext(Dispatchers.IO) {
         val cb = object : TokenCallback {
             override fun onToken(piece: String) { onToken(piece) }
             override fun isCancelled(): Boolean = isCancelled()
+            override fun onMetrics(tokPerSec: Float, ttftMs: Long) {
+                onMetrics?.invoke(tokPerSec, ttftMs)
+            }
         }
-        nativeGenerate(handle, prompt, maxTokens, temp, topP, topK, repeatPenalty, cb) ?: ""
+        nativeGenerate(handle, prompt, maxTokens, temp, topP, topK, repeatPenalty, speculative, cb) ?: ""
     }
 }

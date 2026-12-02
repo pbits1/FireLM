@@ -44,9 +44,17 @@ android {
         jvmTarget = "17"
     }
 
+    packaging {
+        jniLibs {
+            pickFirsts += listOf("**/liblfm_jni.so")
+        }
+    }
+
     sourceSets {
         getByName("main") {
-            if (!rebuildNative) {
+            if (rebuildNative) {
+                jniLibs.setSrcDirs(emptyList<String>())
+            } else {
                 jniLibs.srcDirs("src/main/jniLibs")
             }
         }

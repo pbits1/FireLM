@@ -24,6 +24,9 @@ struct NativeContext {
     std::mutex gen_mutex; // only one generation at a time
     int n_ctx = 2048;
     int actual_gpu_layers = 0;
+    int n_threads = 4;
+    int n_threads_batch = 6;
+    int kv_cache_type = 4; // 4 = Q4_0, 8 = Q8_0
     std::vector<llama_token> prev_tokens;
 };
 
@@ -55,7 +58,7 @@ Java_com_lfmlocal_app_inference_LlamaBridge_nativeInit(JNIEnv* env, jclass) {
 JNIEXPORT jlong JNICALL
 Java_com_lfmlocal_app_inference_LlamaBridge_nativeLoadModel(
         JNIEnv* env, jclass,
-        jstring jpath, jint n_ctx, jint n_threads, jint n_gpu_layers) {
+        jstring jpath, jint n_ctx, jint n_threads, jint n_threads_batch, jint n_gpu_layers, jint kv_cache_type) {
     const char* path = env->GetStringUTFChars(jpath, nullptr);
     std::string model_path(path ? path : "");
     if (path) env->ReleaseStringUTFChars(jpath, path);
@@ -64,6 +67,9 @@ Java_com_lfmlocal_app_inference_LlamaBridge_nativeLoadModel(
 
     auto* nc = new NativeContext();
     nc->n_ctx = n_ctx > 0 ? n_ctx : 2048;
+    nc->n_threads = n_threads > 0 ? n_threads : 4;
+    nc->n_threads_batch = n_threads_batch > 0 ? n_threads_batch : std::max(nc->n_threads, 6);
+    nc->kv_cache_type = (kv_cache_type == 8) ? 8 : 4;
 
     llama_model_params mparams = llama_model_default_params();
     mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
@@ -86,11 +92,11 @@ Java_com_lfmlocal_app_inference_LlamaBridge_nativeLoadModel(
     cparams.n_ctx = (uint32_t) nc->n_ctx;
     cparams.n_batch = 512;
     cparams.n_ubatch = 512;
-    cparams.n_threads = n_threads > 0 ? n_threads : 4;
-    cparams.n_threads_batch = cparams.n_threads;
+    cparams.n_threads = nc->n_threads;
+    cparams.n_threads_batch = nc->n_threads_batch;
     cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;  // massive speedup on ARM NEON
-    cparams.type_k = GGML_TYPE_Q8_0;  // quantized KV cache = less memory + faster attention
-    cparams.type_v = GGML_TYPE_Q8_0;
+    cparams.type_k = (nc->kv_cache_type == 4) ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;  // Q4_0 cuts KV bandwidth in half
+    cparams.type_v = (nc->kv_cache_type == 4) ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
     cparams.abort_callback = [](void* data) -> bool {
         auto* ctx_ptr = static_cast<NativeContext*>(data);
         return ctx_ptr && ctx_ptr->abort.load();
@@ -116,8 +122,9 @@ Java_com_lfmlocal_app_inference_LlamaBridge_nativeLoadModel(
 
     bool gpu_supported = llama_supports_gpu_offload();
     nc->actual_gpu_layers = (gpu_supported && mparams.n_gpu_layers > 0) ? mparams.n_gpu_layers : 0;
-    LOGI("model loaded: %s ctx=%d threads=%d gpu_layers=%d (actual=%d, gpu_supported=%d)",
-         model_path.c_str(), nc->n_ctx, cparams.n_threads, n_gpu_layers, nc->actual_gpu_layers, gpu_supported ? 1 : 0);
+    LOGI("model loaded: %s ctx=%d threads(decode=%d, prefill=%d) kv_cache=%s gpu_layers=%d (actual=%d, gpu_supported=%d)",
+         model_path.c_str(), nc->n_ctx, cparams.n_threads, cparams.n_threads_batch,
+         nc->kv_cache_type == 4 ? "Q4_0" : "Q8_0", n_gpu_layers, nc->actual_gpu_layers, gpu_supported ? 1 : 0);
     return reinterpret_cast<jlong>(nc);
 }
 
@@ -182,8 +189,46 @@ static size_t valid_utf8_prefix_len(const std::string& str) {
     return len;
 }
 
+static int find_ngram_draft(
+        const std::vector<llama_token>& tokens,
+        int n_gram_len,
+        int max_draft,
+        const llama_vocab* vocab,
+        std::vector<llama_token>& draft_out) {
+    draft_out.clear();
+    int total = (int)tokens.size();
+    if (total < n_gram_len + 1) return 0;
+
+    const llama_token* query = &tokens[total - n_gram_len];
+
+    // Search backwards through past history (most recent first)
+    for (int i = total - n_gram_len - 1; i >= 0; --i) {
+        bool match = true;
+        for (int k = 0; k < n_gram_len; ++k) {
+            if (tokens[i + k] != query[k]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            int cand_start = i + n_gram_len;
+            for (int d = 0; d < max_draft && (cand_start + d) < total; ++d) {
+                llama_token cand = tokens[cand_start + d];
+                if (cand == llama_vocab_eos(vocab) || llama_vocab_is_eog(vocab, cand)) {
+                    break;
+                }
+                draft_out.push_back(cand);
+            }
+            if (!draft_out.empty()) {
+                return (int)draft_out.size();
+            }
+        }
+    }
+    return 0;
+}
+
 // Blocking generation with streaming callback.
-// callback: com.lfmlocal.app.inference.TokenCallback { void onToken(String piece); boolean isCancelled(); }
+// callback: com.lfmlocal.app.inference.TokenCallback { void onToken(String piece); boolean isCancelled(); void onMetrics(float tokPerSec, long ttftMs); }
 JNIEXPORT jstring JNICALL
 Java_com_lfmlocal_app_inference_LlamaBridge_nativeGenerate(
         JNIEnv* env, jclass,
@@ -194,6 +239,7 @@ Java_com_lfmlocal_app_inference_LlamaBridge_nativeGenerate(
         jfloat top_p,
         jint top_k,
         jfloat repeat_penalty,
+        jboolean speculative,
         jobject callback) {
     NativeContext* nc = as_ctx(h);
     if (!nc || !nc->ctx || !nc->model) {
@@ -211,6 +257,9 @@ Java_com_lfmlocal_app_inference_LlamaBridge_nativeGenerate(
         ? env->GetMethodID(cb_cls, "onToken", "(Ljava/lang/String;)V") : nullptr;
     jmethodID is_cancelled = (callback && cb_cls)
         ? env->GetMethodID(cb_cls, "isCancelled", "()Z") : nullptr;
+    jmethodID on_metrics = (callback && cb_cls)
+        ? env->GetMethodID(cb_cls, "onMetrics", "(FJ)V") : nullptr;
+    if (env->ExceptionCheck()) { env->ExceptionClear(); on_metrics = nullptr; }
 
     const llama_vocab* vocab = llama_model_get_vocab(nc->model);
     const int n_ctx = (int) llama_n_ctx(nc->ctx);
@@ -286,14 +335,15 @@ Java_com_lfmlocal_app_inference_LlamaBridge_nativeGenerate(
         }
     }
 
-    // Sync prompt tokens into context history (must resize to actual token count)
+    // Sync prompt tokens into context history
     prompt_tokens.resize(n_prompt);
     nc->prev_tokens = prompt_tokens;
 
+    double prefill_ms = 0.0;
     int prefill_count = n_prompt - n_past;
     if (prefill_count > 0) {
         auto t_prefill_end = std::chrono::steady_clock::now();
-        double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
+        prefill_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
         LOGI("prefill: %d tokens in %.1f ms (%.1f tok/s)", prefill_count, prefill_ms,
              prefill_count * 1000.0 / prefill_ms);
     }
@@ -311,23 +361,17 @@ Java_com_lfmlocal_app_inference_LlamaBridge_nativeGenerate(
     llama_pos n_cur = n_prompt;
     int generated_count = 0;
     auto t_gen_start = std::chrono::steady_clock::now();
-    for (int i = 0; i < max_new; i++) {
-        if (nc->abort.load()) break;
-        if (callback && is_cancelled && env->CallBooleanMethod(callback, is_cancelled)) break;
 
-        // Sample token from the logits of the last decoded token (index -1)
-        llama_token tok = llama_sampler_sample(nc->sampler, nc->ctx, -1);
-        llama_sampler_accept(nc->sampler, tok);
-        if (tok == eos || llama_vocab_is_eog(vocab, tok)) break;
+    auto emit_token = [&](llama_token tok) -> bool {
+        if (tok == eos || llama_vocab_is_eog(vocab, tok)) return false;
 
         char buf[256];
         int n = llama_token_to_piece(vocab, tok, buf, sizeof(buf), 0, true);
         std::string piece;
         if (n > 0) piece.assign(buf, (size_t)n);
 
-        // Filter out explicit template stop tags
-        if (piece == "<|im_end|>" || piece == "<|endoftext|>" || piece == "<|im_start|>") {
-            break;
+        if (piece == "<|im_end|>" || piece == "<|endoftext|>" || piece == "<|im_start|>" || piece == "<end_of_turn>") {
+            return false;
         }
 
         out += piece;
@@ -335,14 +379,12 @@ Java_com_lfmlocal_app_inference_LlamaBridge_nativeGenerate(
         generated_count++;
         nc->prev_tokens.push_back(tok);
 
-        // Strip trailing <|im_end|> if split across tokens
         static const char* STOP = "<|im_end|>";
         if (out.size() >= 10 && out.compare(out.size() - 10, 10, STOP) == 0) {
             out.resize(out.size() - 10);
-            break;
+            return false;
         }
 
-        // Emit safe complete UTF-8 bytes to Java
         size_t safe_len = valid_utf8_prefix_len(utf8_pending);
         if (safe_len > 0) {
             std::string to_emit = utf8_pending.substr(0, safe_len);
@@ -352,24 +394,101 @@ Java_com_lfmlocal_app_inference_LlamaBridge_nativeGenerate(
                 jstring jpiece = env->NewStringUTF(to_emit.c_str());
                 env->CallVoidMethod(callback, on_token, jpiece);
                 env->DeleteLocalRef(jpiece);
-                if (env->ExceptionCheck()) { env->ExceptionClear(); break; }
+                if (env->ExceptionCheck()) { env->ExceptionClear(); return false; }
             }
         }
+        return true;
+    };
 
-        // Decode the generated token so next iteration has logits ready
-        batch.n_tokens = 0;
-        batch_add_token(batch, tok, n_cur++, true);
-        if (llama_decode(nc->ctx, batch) != 0) {
-            LOGE("llama_decode failed during generation step %d", i);
-            break;
+    // First token sampled from prompt prefill logits
+    llama_token cur_tok = llama_sampler_sample(nc->sampler, nc->ctx, -1);
+    llama_sampler_accept(nc->sampler, cur_tok);
+
+    if (emit_token(cur_tok)) {
+        std::vector<llama_token> draft;
+        while (generated_count < max_new) {
+            if (nc->abort.load()) break;
+            if (callback && is_cancelled && env->CallBooleanMethod(callback, is_cancelled)) break;
+
+            if (speculative && find_ngram_draft(nc->prev_tokens, 3, 2, vocab, draft) > 0) {
+                batch.n_tokens = 0;
+                batch_add_token(batch, cur_tok, n_cur, true);
+                for (size_t d = 0; d < draft.size(); ++d) {
+                    batch_add_token(batch, draft[d], n_cur + 1 + (llama_pos)d, true);
+                }
+                if (llama_decode(nc->ctx, batch) != 0) {
+                    LOGE("llama_decode failed in speculative step");
+                    break;
+                }
+
+                llama_token t0 = llama_sampler_sample(nc->sampler, nc->ctx, 0);
+                llama_sampler_accept(nc->sampler, t0);
+                if (t0 == draft[0]) {
+                    // Draft 0 accepted
+                    if (!emit_token(draft[0])) {
+                        llama_memory_seq_rm(llama_get_memory(nc->ctx), 0, n_cur + 2, -1);
+                        break;
+                    }
+                    if (draft.size() > 1) {
+                        llama_token t1 = llama_sampler_sample(nc->sampler, nc->ctx, 1);
+                        llama_sampler_accept(nc->sampler, t1);
+                        if (t1 == draft[1]) {
+                            // Draft 1 accepted
+                            if (!emit_token(draft[1])) {
+                                llama_memory_seq_rm(llama_get_memory(nc->ctx), 0, n_cur + 3, -1);
+                                break;
+                            }
+                            llama_token t2 = llama_sampler_sample(nc->sampler, nc->ctx, 2);
+                            llama_sampler_accept(nc->sampler, t2);
+                            if (!emit_token(t2)) break;
+                            cur_tok = t2;
+                            n_cur += 3;
+                        } else {
+                            llama_memory_seq_rm(llama_get_memory(nc->ctx), 0, n_cur + 2, -1);
+                            if (!emit_token(t1)) break;
+                            cur_tok = t1;
+                            n_cur += 2;
+                        }
+                    } else {
+                        llama_token t1 = llama_sampler_sample(nc->sampler, nc->ctx, 1);
+                        llama_sampler_accept(nc->sampler, t1);
+                        if (!emit_token(t1)) break;
+                        cur_tok = t1;
+                        n_cur += 2;
+                    }
+                } else {
+                    llama_memory_seq_rm(llama_get_memory(nc->ctx), 0, n_cur + 1, -1);
+                    if (!emit_token(t0)) break;
+                    cur_tok = t0;
+                    n_cur += 1;
+                }
+            } else {
+                // Standard single-token autoregressive step
+                batch.n_tokens = 0;
+                batch_add_token(batch, cur_tok, n_cur++, true);
+                if (llama_decode(nc->ctx, batch) != 0) {
+                    LOGE("llama_decode failed during generation step");
+                    break;
+                }
+                llama_token next_tok = llama_sampler_sample(nc->sampler, nc->ctx, -1);
+                llama_sampler_accept(nc->sampler, next_tok);
+                if (!emit_token(next_tok)) break;
+                cur_tok = next_tok;
+            }
         }
     }
 
     llama_batch_free(batch);
     auto t_gen_end = std::chrono::steady_clock::now();
     double gen_ms = std::chrono::duration<double, std::milli>(t_gen_end - t_gen_start).count();
-    double gen_tps = generated_count > 0 ? generated_count * 1000.0 / gen_ms : 0;
-    LOGI("generation complete: %d tokens in %.1f ms (%.1f tok/s)", generated_count, gen_ms, gen_tps);
+    double gen_tps = (generated_count > 1 && gen_ms > 0) ? (generated_count - 1) * 1000.0 / gen_ms : 0;
+    LOGI("generation complete: %d tokens in %.1f ms (%.1f tok/s, ttft=%.1f ms)",
+         generated_count, gen_ms, gen_tps, prefill_ms);
+
+    if (on_metrics) {
+        env->CallVoidMethod(callback, on_metrics, (jfloat)gen_tps, (jlong)prefill_ms);
+        if (env->ExceptionCheck()) { env->ExceptionClear(); }
+    }
 
     // Flush any remaining UTF-8 bytes at completion
     if (!utf8_pending.empty() && on_token) {

@@ -19,7 +19,7 @@ export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/28.2.13676358}
 export JAVA_HOME=${JAVA_HOME:-$HOME/.jdks/jbr-21.0.11}
 export PATH=$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH
 
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" && cd -P .
 echo "== ANDROID_HOME=$ANDROID_HOME"
 echo "== NDK=$ANDROID_NDK_HOME"
 echo "== Java: $($JAVA_HOME/bin/java -version 2>&1 | head -n1)"

@@ -47,11 +47,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val cores = Runtime.getRuntime().availableProcessors()
             return when {
                 cores >= 8 -> 4
+                cores >= 6 -> 4
                 cores >= 4 -> 3
                 else -> maxOf(1, cores)
             }
         }
+
+        fun calculatePrefillThreads(): Int {
+            val cores = Runtime.getRuntime().availableProcessors()
+            return maxOf(4, cores)
+        }
     }
+
+    data class BenchmarkResult(
+        val cpuTokPerSec: Float,
+        val cpuTtftMs: Long,
+        val gpuTokPerSec: Float?,
+        val gpuTtftMs: Long?,
+        val recommendedBackend: String,
+        val summary: String
+    )
 
     private val scanManager = ModelScanManager(application)
     private val inferenceCoordinator = InferenceCoordinator()
@@ -103,7 +118,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var cpuThreads by mutableStateOf(AppPreferences.getCpuThreads(application, calculateInferenceThreads()))
         private set
+    var cpuThreadsBatch by mutableStateOf(AppPreferences.getCpuThreadsBatch(application, calculatePrefillThreads()))
+        private set
+    var kvCacheType by mutableStateOf(AppPreferences.getKvCacheType(application, "Q4_0"))
+        private set
+    var speculativeDecoding by mutableStateOf(AppPreferences.isSpeculativeDecoding(application, true))
+        private set
     var sustainedPerformanceMode by mutableStateOf(AppPreferences.getSustainedPerformance(application, true))
+        private set
+
+    // Hardware Benchmark State
+    var isBenchmarking by mutableStateOf(false)
+        private set
+    var benchmarkStatus by mutableStateOf("")
+        private set
+    var benchmarkResult by mutableStateOf<BenchmarkResult?>(null)
         private set
 
     // LM Studio System Prompt Deck
@@ -258,6 +287,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun updateSustainedPerformance(enabled: Boolean) {
         sustainedPerformanceMode = enabled
         AppPreferences.saveSustainedPerformance(getApplication(), enabled)
+    }
+
+    fun selectKvCacheType(type: String) {
+        if (kvCacheType == type) return
+        kvCacheType = type
+        AppPreferences.saveKvCacheType(getApplication(), type)
+        reloadModelWithNewSettings()
+    }
+
+    fun updateSpeculativeDecoding(enabled: Boolean) {
+        speculativeDecoding = enabled
+        AppPreferences.saveSpeculativeDecoding(getApplication(), enabled)
+    }
+
+    fun selectCpuThreadsBatch(threads: Int) {
+        if (cpuThreadsBatch == threads) return
+        cpuThreadsBatch = threads
+        AppPreferences.saveCpuThreadsBatch(getApplication(), threads)
+        reloadModelWithNewSettings()
     }
 
     fun selectModel(m: LfmModel) {
@@ -520,7 +568,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             modelPath = modelPath,
             contextWindowSize = contextWindowSize,
             cpuThreads = cpuThreads,
-            requestedGpuLayers = requestedGpu
+            cpuThreadsBatch = cpuThreadsBatch,
+            requestedGpuLayers = requestedGpu,
+            kvCacheType = if (kvCacheType == "Q4_0") 4 else 8
         )
 
         isLoadingModel = false
@@ -600,7 +650,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
             status = "Thinking on-device…"
             val startTime = System.currentTimeMillis()
+            var firstTokenTime = 0L
             var tokenCount = 0
+            var reportedTps: Float? = null
+            var reportedTtft: Long? = null
 
             val out = inferenceCoordinator.generateStreaming(
                 prompt = prompt,
@@ -608,7 +661,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 temp = temperature,
                 topP = topP,
                 repeatPenalty = repeatPenalty,
+                speculative = speculativeDecoding,
+                onMetrics = { tps, ttft ->
+                    reportedTps = tps
+                    reportedTtft = ttft
+                },
                 onToken = { piece ->
+                    if (tokenCount == 0) {
+                        firstTokenTime = System.currentTimeMillis()
+                    }
                     tokenCount++
                     viewModelScope.launch(Dispatchers.Main) {
                         streamingText += piece
@@ -617,11 +678,29 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
 
             val final = out.ifBlank { streamingText }.trim()
-            val elapsedSec = (System.currentTimeMillis() - startTime) / 1000.0
-            val speedInfo = if (tokenCount > 0 && elapsedSec > 0.05) {
-                val tokPerSec = tokenCount / elapsedSec
-                String.format(Locale.US, "%.1f tok/s", tokPerSec)
-            } else null
+            val totalElapsedSec = (System.currentTimeMillis() - startTime) / 1000.0
+            val ttftMs = reportedTtft ?: if (firstTokenTime > 0) (firstTokenTime - startTime) else null
+            val decodeDurationSec = if (firstTokenTime > 0) (System.currentTimeMillis() - firstTokenTime) / 1000.0 else totalElapsedSec
+            val decodeTokens = if (tokenCount > 1) tokenCount - 1 else tokenCount
+
+            val speedInfo = when {
+                reportedTps != null && reportedTps!! > 0f -> {
+                    if (ttftMs != null && ttftMs > 0) {
+                        String.format(Locale.US, "%.1f tok/s · TTFT %dms", reportedTps!!, ttftMs)
+                    } else {
+                        String.format(Locale.US, "%.1f tok/s", reportedTps!!)
+                    }
+                }
+                tokenCount > 0 && decodeDurationSec > 0.05 -> {
+                    val tokPerSec = decodeTokens / decodeDurationSec
+                    if (ttftMs != null && ttftMs > 0) {
+                        String.format(Locale.US, "%.1f tok/s · TTFT %dms", tokPerSec, ttftMs)
+                    } else {
+                        String.format(Locale.US, "%.1f tok/s", tokPerSec)
+                    }
+                }
+                else -> null
+            }
 
             if (isGenerating) {
                 messages = messages + ChatMsg(
@@ -684,6 +763,159 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 activePfd?.close()
                 activePfd = null
             } catch (_: Throwable) { }
+        }
+    }
+
+    fun runSocBenchmark() {
+        if (busy || isBenchmarking) return
+        val m = selectedModel
+        if (!GgufScanner.isDownloaded(getApplication(), m)) {
+            status = "Please download ${m.label} first to run the SoC benchmark."
+            return
+        }
+
+        isBenchmarking = true
+        benchmarkResult = null
+        benchmarkStatus = "Initializing SoC benchmark..."
+
+        viewModelScope.launch {
+            try {
+                inferenceCoordinator.freeModel()
+
+                val modelPath = withContext(Dispatchers.IO) {
+                    scanManager.resolveModelPath(m) { pfd -> activePfd = pfd }
+                } ?: run {
+                    benchmarkStatus = "Failed to locate model file."
+                    isBenchmarking = false
+                    return@launch
+                }
+
+                val testPrompt = LlamaBridge.buildPrompt(
+                    family = m.family,
+                    modelFileName = m.file,
+                    system = "Be brief.",
+                    history = emptyList(),
+                    user = "Name three planets in our solar system."
+                )
+
+                // 1. Benchmark CPU (KleidiAI NEON)
+                benchmarkStatus = "Phase 1/2: Benchmarking CPU (KleidiAI NEON)..."
+                var cpuTps = 0f
+                var cpuTtft = 0L
+
+                val cpuLoad = inferenceCoordinator.loadModel(
+                    modelPath = modelPath,
+                    contextWindowSize = 512,
+                    cpuThreads = calculateInferenceThreads(),
+                    cpuThreadsBatch = calculatePrefillThreads(),
+                    requestedGpuLayers = 0,
+                    kvCacheType = 4
+                )
+
+                if (cpuLoad.isSuccess) {
+                    val startCpu = System.currentTimeMillis()
+                    var firstTokCpu = 0L
+                    var tokCountCpu = 0
+                    inferenceCoordinator.generateStreaming(
+                        prompt = testPrompt,
+                        maxTokens = 32,
+                        temp = 0.1f,
+                        topP = 0.9f,
+                        repeatPenalty = 1.05f,
+                        speculative = false,
+                        onMetrics = { tps, ttft ->
+                            cpuTps = tps
+                            cpuTtft = ttft
+                        },
+                        onToken = {
+                            if (tokCountCpu == 0) firstTokCpu = System.currentTimeMillis()
+                            tokCountCpu++
+                        }
+                    )
+                    if (cpuTps <= 0f && tokCountCpu > 1) {
+                        val dur = (System.currentTimeMillis() - firstTokCpu) / 1000.0
+                        cpuTps = ((tokCountCpu - 1) / dur).toFloat()
+                        cpuTtft = firstTokCpu - startCpu
+                    }
+                    inferenceCoordinator.freeModel()
+                }
+
+                // 2. Benchmark GPU (Vulkan)
+                benchmarkStatus = "Phase 2/2: Benchmarking Mali/Adreno GPU (Vulkan)..."
+                var gpuTps: Float? = null
+                var gpuTtft: Long? = null
+
+                val gpuLoad = inferenceCoordinator.loadModel(
+                    modelPath = modelPath,
+                    contextWindowSize = 512,
+                    cpuThreads = calculateInferenceThreads(),
+                    cpuThreadsBatch = calculatePrefillThreads(),
+                    requestedGpuLayers = 32,
+                    kvCacheType = 4
+                )
+
+                if (gpuLoad.isSuccess && gpuLoad.actualGpuLayers > 0) {
+                    val startGpu = System.currentTimeMillis()
+                    var firstTokGpu = 0L
+                    var tokCountGpu = 0
+                    inferenceCoordinator.generateStreaming(
+                        prompt = testPrompt,
+                        maxTokens = 32,
+                        temp = 0.1f,
+                        topP = 0.9f,
+                        repeatPenalty = 1.05f,
+                        speculative = false,
+                        onMetrics = { tps, ttft ->
+                            gpuTps = tps
+                            gpuTtft = ttft
+                        },
+                        onToken = {
+                            if (tokCountGpu == 0) firstTokGpu = System.currentTimeMillis()
+                            tokCountGpu++
+                        }
+                    )
+                    if ((gpuTps == null || gpuTps!! <= 0f) && tokCountGpu > 1) {
+                        val dur = (System.currentTimeMillis() - firstTokGpu) / 1000.0
+                        gpuTps = ((tokCountGpu - 1) / dur).toFloat()
+                        gpuTtft = firstTokGpu - startGpu
+                    }
+                    inferenceCoordinator.freeModel()
+                }
+
+                val rec = if (gpuTps != null && gpuTps!! > cpuTps * 1.05f) "GPU" else "CPU"
+                val summary = if (gpuTps != null && gpuTps!! > 0f) {
+                    if (rec == "GPU") {
+                        val ratio = gpuTps!! / maxOf(cpuTps, 0.1f)
+                        String.format(Locale.US, "Vulkan GPU is %.1fx faster than CPU on your device.", ratio)
+                    } else {
+                        val ratio = cpuTps / maxOf(gpuTps!!, 0.1f)
+                        String.format(Locale.US, "CPU with KleidiAI is %.1fx faster than GPU on this chipset.", ratio)
+                    }
+                } else {
+                    "GPU acceleration unavailable on this device; CPU with KleidiAI is optimal."
+                }
+
+                benchmarkResult = BenchmarkResult(
+                    cpuTokPerSec = cpuTps,
+                    cpuTtftMs = cpuTtft,
+                    gpuTokPerSec = gpuTps,
+                    gpuTtftMs = gpuTtft,
+                    recommendedBackend = rec,
+                    summary = summary
+                )
+                benchmarkStatus = "Benchmark completed!"
+            } catch (e: Throwable) {
+                benchmarkStatus = "Benchmark error: ${e.message}"
+            } finally {
+                isBenchmarking = false
+                loadModelForSelectedSuspend()
+            }
+        }
+    }
+
+    fun applyBenchmarkRecommendation() {
+        benchmarkResult?.let { res ->
+            selectComputeBackend(res.recommendedBackend)
         }
     }
 

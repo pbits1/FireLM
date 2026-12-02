@@ -46,6 +46,8 @@ add_library(lfm_jni SHARED
   llama_jni.cpp
 )
 
+target_compile_options(lfm_jni PRIVATE -O3 -fvisibility=hidden)
+
 # Link llama, vulkan, android, and log
 target_link_libraries(lfm_jni
   PRIVATE
